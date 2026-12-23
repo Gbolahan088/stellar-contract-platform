@@ -223,6 +223,10 @@ enum Command {
         /// full summary and filters `changes` to breaking entries.
         #[arg(long)]
         breaking_only: bool,
+        /// Print counts grouped by severity and change kind instead of the full change list
+        /// (incompatible with --markdown in human mode).
+        #[arg(long)]
+        stat: bool,
     },
     /// Assess compatibility of two contract interfaces.
     Compat {
@@ -632,6 +636,10 @@ const SCHEMAS: &[(&str, &str)] = &[
     (
         "diff",
         include_str!("../../../docs/schemas/diff.schema.json"),
+    ),
+    (
+        "diff.stat",
+        include_str!("../../../docs/schemas/diff.stat.schema.json"),
     ),
     (
         "doctor",
@@ -1055,7 +1063,13 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
             markdown,
             allowlist,
             breaking_only,
+            stat,
         } => {
+            if *stat && *markdown && format == OutputFormat::Human {
+                return Err(ObservatoryError::invalid(
+                    "`--stat` cannot be combined with `--markdown`",
+                ));
+            }
             // Validate the allowlist before any WASM parsing work.
             let allowlist = match allowlist {
                 Some(path) => {
@@ -1073,6 +1087,13 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
             let mut result = diff(&old_interface, &new_interface);
             if let Some(allowlist) = &allowlist {
                 result.apply_allowlist(allowlist, &observatory_diff::current_utc_date())?;
+            }
+            if *stat {
+                let summary = result.stat();
+                emit(format, cli.compact, "diff.stat", &summary, || {
+                    print_diff_stat(&summary)
+                })?;
+                return Ok(ObservatoryExit::Success);
             }
             let filtered;
             let view = if *breaking_only {
@@ -2816,6 +2837,26 @@ fn print_events(payload: &serde_json::Value) {
                 event["event_type"].as_str().unwrap_or(""),
                 event["topics"].as_array().map_or(0, Vec::len)
             );
+        }
+    }
+}
+
+fn print_diff_stat(summary: &observatory_diff::DiffSummary) {
+    println!("severity      count");
+    println!("breaking      {}", summary.breaking);
+    println!("non_breaking  {}", summary.non_breaking);
+    println!("informational {}", summary.informational);
+    println!("total         {}", summary.total);
+    if summary.acknowledged > 0 {
+        println!("acknowledged  {}", summary.acknowledged);
+    }
+    println!("");
+    println!("kind                  count");
+    if summary.by_kind.is_empty() {
+        println!("(none)                0");
+    } else {
+        for (kind, count) in &summary.by_kind {
+            println!("{:<20}  {}", kind.as_str(), count);
         }
     }
 }

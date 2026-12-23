@@ -125,7 +125,7 @@ SSRF policy before any request. Without the `live` feature, omitting
 `--rpc-fixture` and the file fails with an actionable usage error (exit `2`).
 The default unit test suite stays offline.
 
-### `diff <OLD> <NEW> [--allowlist <FILE>] [--markdown] [--breaking-only]`
+### `diff <OLD> <NEW> [--allowlist <FILE>] [--markdown] [--breaking-only] [--stat]`
 
 Diff two contract interfaces. `--allowlist` takes a versioned allowlist file
 (`.json`, `.yml`/`.yaml`, or `.toml`) of acknowledged changes matched by
@@ -139,6 +139,13 @@ only; the summary header still reports the full diff counts. With `--json`
 (or `--format json`), the report is always JSON (taking precedence over
 `--markdown`) and retains the full `summary` counts while `changes` is filtered
 to breaking entries.
+
+`--stat` prints a compact overview of counts grouped by severity (`breaking`,
+`non_breaking`, `informational`, `total`) and change kind instead of the full
+change list, in deterministic kind order. With `--json` the report kind is
+`diff.stat` and the data contains the same grouped counts (`summary` shape);
+exit codes match a normal diff. Combining `--stat` with `--markdown` in human
+mode is rejected as a usage error (exit `2`).
 
 ### `compat <OLD> <NEW> [--policy strict|lenient|additive] [--policy-file <FILE>]`
 
