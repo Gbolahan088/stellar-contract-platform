@@ -81,7 +81,9 @@ use observatory_deployment::{
 use observatory_diff::{diff, AllowlistFile, Severity};
 use observatory_interface::ContractInterface;
 use observatory_output::{report, ErrorReport};
-use observatory_rpc::{Endpoint, MockTransport, RpcClient, Transport};
+use observatory_rpc::{
+    Endpoint, HealthResult, MockTransport, RetryPolicy, RpcClient, SystemClock, Transport,
+};
 use observatory_spec::SpecEntityKind;
 use observatory_verify::VerificationStatus;
 use serde::Serialize;
@@ -245,6 +247,9 @@ enum Command {
         #[arg(long)]
         explain: bool,
     },
+    /// Probe the configured RPC endpoint.
+    #[command(subcommand)]
+    Rpc(RpcCommand),
     /// Inspect a deployed contract using an RPC fixture or live endpoint.
     #[command(subcommand)]
     Deployment(DeploymentCommand),
@@ -292,6 +297,22 @@ enum Command {
         /// Shell to generate completions for.
         #[arg(value_enum)]
         shell: Shell,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RpcCommand {
+    /// Probe the configured RPC endpoint with a bounded getHealth request.
+    Health {
+        /// RPC endpoint URL for the live transport (or use configured `rpc.endpoint` / network default).
+        #[arg(long, value_name = "URL")]
+        rpc_url: Option<String>,
+        /// Network label used to select the default RPC endpoint when no URL or configured endpoint is set.
+        #[arg(long)]
+        network: Option<String>,
+        /// JSON fixture mapping RPC method to result (offline mock; overrides live RPC).
+        #[arg(long, value_name = "PATH")]
+        rpc_fixture: Option<PathBuf>,
     },
 }
 
@@ -604,6 +625,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::Diff { .. } => "diff",
         Command::Compat { .. } => "compat",
         Command::Fingerprint { .. } => "fingerprint",
+        Command::Rpc(_) => "rpc",
         Command::Deployment(_) => "deployment",
         Command::Verify(_) => "verify",
         Command::Audit(_) => "audit",
@@ -680,6 +702,10 @@ const SCHEMAS: &[(&str, &str)] = &[
     (
         "repro.sbom.cyclonedx",
         include_str!("../../../docs/schemas/repro.sbom.cyclonedx.schema.json"),
+    ),
+    (
+        "rpc.health",
+        include_str!("../../../docs/schemas/rpc.health.schema.json"),
     ),
     (
         "security",
@@ -1208,6 +1234,35 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
             })?;
             Ok(ObservatoryExit::Success)
         }
+        Command::Rpc(RpcCommand::Health {
+            rpc_url,
+            network,
+            rpc_fixture,
+        }) => {
+            let network = resolve_network(&project, network);
+            let (client, endpoint_class) = rpc_health_client(
+                &project,
+                cli.profile.as_deref(),
+                rpc_fixture.as_deref(),
+                rpc_url.as_deref(),
+                &network,
+            )?;
+            let endpoint = client.endpoint().as_str().to_string();
+            let started = std::time::Instant::now();
+            let health = client.get_health_with_retry(&RetryPolicy::default(), &SystemClock)?;
+            let latency_ms = started.elapsed().as_millis() as u64;
+            let report = RpcHealthReport {
+                reachable: true,
+                endpoint,
+                endpoint_class,
+                latency_ms,
+                health,
+            };
+            emit(format, cli.compact, "rpc.health", &report, || {
+                print_rpc_health(&report)
+            })?;
+            Ok(ObservatoryExit::Success)
+        }
         Command::Deployment(DeploymentCommand::Inspect {
             contract,
             rpc_fixture,
@@ -1677,7 +1732,7 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
                 "schema_version": observatory_core::SCHEMA_VERSION,
                 "capabilities": [
                     "inspect", "spec", "events", "diff", "compat",
-                    "fingerprint", "deployment", "verify", "repro", "doctor"
+                    "fingerprint", "rpc.health", "deployment", "verify", "repro", "doctor"
                 ],
                 "rpc_transport": rpc_transport_description(),
                 "networks": networks,
@@ -1864,6 +1919,18 @@ impl Transport for CliTransport {
     }
 }
 
+#[cfg(not(feature = "live"))]
+const LIVE_RPC_DISABLED_MESSAGE: &str = "live RPC transport is not enabled in this build; pass --rpc-fixture <FILE>, or rebuild with `--features live` to use --rpc-url/--network";
+
+#[derive(Debug, Serialize)]
+struct RpcHealthReport {
+    reachable: bool,
+    endpoint: String,
+    endpoint_class: String,
+    latency_ms: u64,
+    health: HealthResult,
+}
+
 fn fixture_client(path: &Path) -> Result<RpcClient<CliTransport>> {
     let value = read_json(path)?;
     let transport = MockTransport::from_json(&value)?;
@@ -1887,13 +1954,29 @@ fn rpc_client(
     rpc_client_live(project, profile, rpc_url, network)
 }
 
+fn rpc_health_client(
+    project: &observatory_platform::ProjectConfig,
+    profile: Option<&str>,
+    fixture: Option<&Path>,
+    rpc_url: Option<&str>,
+    network: &str,
+) -> Result<(RpcClient<CliTransport>, String)> {
+    if let Some(url) = rpc_url {
+        let _ = Endpoint::parse(url)?;
+    }
+    if let Some(path) = fixture {
+        return Ok((fixture_client(path)?, "mock".to_string()));
+    }
+    rpc_health_client_live(project, profile, rpc_url, network)
+}
+
 #[cfg(feature = "live")]
-fn rpc_client_live(
+fn resolve_live_endpoint(
     project: &observatory_platform::ProjectConfig,
     profile: Option<&str>,
     rpc_url: Option<&str>,
     network: &str,
-) -> Result<RpcClient<CliTransport>> {
+) -> Result<(Endpoint, Vec<std::net::IpAddr>)> {
     let endpoint = if let Some(url) = rpc_url {
         Endpoint::parse(url)?
     } else if let Some(url) = project.rpc_endpoint_for(profile)? {
@@ -1907,13 +1990,60 @@ fn rpc_client_live(
     } else {
         observatory_rpc::SsrfPolicy::strict()
     };
-    endpoint.validate_ssrf(&policy)?;
+    let addresses = endpoint.validate_ssrf(&policy)?;
+    Ok((endpoint, addresses))
+}
+
+#[cfg(feature = "live")]
+fn build_live_client(
+    project: &observatory_platform::ProjectConfig,
+    endpoint: Endpoint,
+) -> Result<RpcClient<CliTransport>> {
     let transport = observatory_rpc::HttpTransport::with_timeouts(
         endpoint.clone(),
         project.rpc_timeouts()?,
         project.rpc_max_response_bytes()?,
     )?;
     Ok(RpcClient::new(endpoint, CliTransport::Live(transport)))
+}
+
+#[cfg(feature = "live")]
+fn rpc_client_live(
+    project: &observatory_platform::ProjectConfig,
+    profile: Option<&str>,
+    rpc_url: Option<&str>,
+    network: &str,
+) -> Result<RpcClient<CliTransport>> {
+    let (endpoint, _) = resolve_live_endpoint(project, profile, rpc_url, network)?;
+    build_live_client(project, endpoint)
+}
+
+#[cfg(feature = "live")]
+fn rpc_health_client_live(
+    project: &observatory_platform::ProjectConfig,
+    profile: Option<&str>,
+    rpc_url: Option<&str>,
+    network: &str,
+) -> Result<(RpcClient<CliTransport>, String)> {
+    let (endpoint, addresses) = resolve_live_endpoint(project, profile, rpc_url, network)?;
+    let mut classes = BTreeSet::new();
+    for address in &addresses {
+        let class = observatory_rpc::net::classify(*address);
+        let name = serde_json::to_value(class)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_string))
+            .unwrap_or_else(|| "unknown".to_string());
+        classes.insert(name);
+    }
+    let endpoint_class = match classes.len() {
+        0 => "unknown".to_string(),
+        1 => classes
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "unknown".to_string()),
+        _ => "mixed".to_string(),
+    };
+    Ok((build_live_client(project, endpoint)?, endpoint_class))
 }
 
 #[cfg(not(feature = "live"))]
@@ -1923,9 +2053,17 @@ fn rpc_client_live(
     _rpc_url: Option<&str>,
     _network: &str,
 ) -> Result<RpcClient<CliTransport>> {
-    Err(ObservatoryError::invalid(
-        "live RPC transport is not enabled in this build; pass --rpc-fixture <FILE>, or rebuild with `--features live` to use --rpc-url/--network",
-    ))
+    Err(ObservatoryError::invalid(LIVE_RPC_DISABLED_MESSAGE))
+}
+
+#[cfg(not(feature = "live"))]
+fn rpc_health_client_live(
+    _project: &observatory_platform::ProjectConfig,
+    _profile: Option<&str>,
+    _rpc_url: Option<&str>,
+    _network: &str,
+) -> Result<(RpcClient<CliTransport>, String)> {
+    Err(ObservatoryError::invalid(LIVE_RPC_DISABLED_MESSAGE))
 }
 
 fn fetch_rpc_events<T: Transport>(
@@ -2818,6 +2956,20 @@ fn print_events(payload: &serde_json::Value) {
             );
         }
     }
+}
+
+fn print_rpc_health(report: &RpcHealthReport) {
+    println!("endpoint: {}", report.endpoint);
+    println!("endpoint_class: {}", report.endpoint_class);
+    println!("reachable: {}", report.reachable);
+    println!("latency_ms: {}", report.latency_ms);
+    println!("status: {}", report.health.status);
+    println!("latest_ledger: {}", report.health.latest_ledger);
+    println!("oldest_ledger: {}", report.health.oldest_ledger);
+    println!(
+        "ledger_retention_window: {}",
+        report.health.ledger_retention_window
+    );
 }
 
 fn print_diff(result: &observatory_diff::InterfaceDiff) {
